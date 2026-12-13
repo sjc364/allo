@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict, deque
+from graphlib import CycleError, TopologicalSorter
 from statistics import median
 
 
@@ -118,6 +119,52 @@ def _logical_seed(items: list[dict], pitch: float) -> dict[str, tuple[int, int]]
     side = max(1, math.ceil(math.sqrt(len(unknown))))
     for index, item in enumerate(unknown):
         positions[item["name"]] = ((index % side) * scale, (index // side) * scale)
+    return positions
+
+
+def _dataflow_seed(
+    items: list[dict],
+    edges: list[dict],
+    sizes: dict[str, tuple[float, float]],
+) -> dict[str, tuple[float, float]] | None:
+    """Place a connected, one-dimensional feed-forward pipeline in rows."""
+    predecessors = {item["name"]: set() for item in items}
+    for edge in edges:
+        predecessors[edge["right"]].add(edge["left"])
+
+    try:
+        order = list(TopologicalSorter(predecessors).static_order())
+    except CycleError:
+        return None
+
+    stage_by_name = {}
+    for name in order:
+        stage_by_name[name] = 1 + max(
+            (stage_by_name[parent] for parent in predecessors[name]),
+            default=-1,
+        )
+
+    rows = defaultdict(list)
+    for item in sorted(items, key=lambda item: (item["pid"], item["name"])):
+        name = item["name"]
+        rows[stage_by_name[name]].append(name)
+
+    row_widths = {
+        stage: sum(sizes[name][0] for name in names)
+        for stage, names in rows.items()
+    }
+    width = max(row_widths.values())
+    positions = {}
+    y = 0
+    # Physical Y increases upward, so place the last stage at the bottom.
+    for stage in sorted(rows, reverse=True):
+        names = rows[stage]
+        x = (width - row_widths[stage]) / 2
+        for name in names:
+            positions[name] = (x, y)
+            x += sizes[name][0]
+        y += max(sizes[name][1] for name in names)
+
     return positions
 
 
@@ -443,12 +490,22 @@ def _legalize(
 def _compact(
     placements: list[dict], edges: list[dict], separation_x: float, separation_y: float,
     passes: int = 4,
+    *,
+    ordered_rows: list[list[str]] | None = None,
 ) -> int:
-    """Slide rectangles to deterministic legal stops in either direction."""
+    """Slide rectangles to legal stops, preserving row and lane order when given."""
+    by_name = {item["name"]: item for item in placements}
+    neighbors = {}
+    for row in ordered_rows or []:
+        for index, name in enumerate(row):
+            previous = by_name[row[index - 1]] if index else None
+            following = by_name[row[index + 1]] if index + 1 < len(row) else None
+            neighbors[name] = previous, following
+    axes = ("x",) if ordered_rows else ("x", "y")
     moves = 0
     for _ in range(max(1, passes)):
         changed = False
-        for axis in ("x", "y"):
+        for axis in axes:
             dimension = "width" if axis == "x" else "height"
             cross_axis = "y" if axis == "x" else "x"
             cross_dimension = "height" if axis == "x" else "width"
@@ -470,7 +527,12 @@ def _compact(
                         candidates.add(obstacle[axis] - item[dimension] - separation)
                 old_score = _physical_score(placements, edges)
                 legal = []
+                previous, following = neighbors.get(item["name"], (None, None))
                 for target in sorted(candidates):
+                    if previous is not None and target <= previous[axis]:
+                        continue
+                    if following is not None and target >= following[axis]:
+                        continue
                     if abs(target - original) <= 1e-9:
                         continue
                     item[axis] = target
@@ -492,6 +554,73 @@ def _compact(
     return moves
 
 
+def _place_pipeline_groups(
+    items: list[dict], edges: list[dict], separation_x: float, separation_y: float,
+) -> tuple[list[dict], int] | None:
+    """Place each connected pipeline in rows, then pack the groups side by side."""
+    if not edges or any(len(item.get("pid", ())) != 1 for item in items):
+        return None
+
+    neighbors = {item["name"]: set() for item in items}
+    for edge in edges:
+        if not edge.get("producer_to_consumer") or edge.get("direction") is not None:
+            return None
+        left, right = edge["left"], edge["right"]
+        neighbors[left].add(right)
+        neighbors[right].add(left)
+    if any(not adjacent for adjacent in neighbors.values()):
+        return None
+
+    group_by_name = {}
+    for root in sorted(neighbors):
+        if root in group_by_name:
+            continue
+        group_by_name[root] = root
+        pending = [root]
+        while pending:
+            for neighbor in neighbors[pending.pop()]:
+                if neighbor not in group_by_name:
+                    group_by_name[neighbor] = root
+                    pending.append(neighbor)
+
+    group_items = defaultdict(list)
+    group_edges = defaultdict(list)
+    sizes = {}
+    for item in items:
+        name = item["name"]
+        group_items[group_by_name[name]].append(item)
+        sizes[name] = item["width"] + separation_x, item["height"] + separation_y
+    for edge in edges:
+        group_edges[group_by_name[edge["left"]]].append(edge)
+
+    positions = {}
+    offset_x = 0.0
+    compaction_moves = 0
+    for root in sorted(group_items):
+        members, streams = group_items[root], group_edges[root]
+        start = _dataflow_seed(members, streams, sizes)
+        if start is None:
+            return None
+        by_row = defaultdict(list)
+        for name in sorted(start, key=lambda name: (-start[name][1], start[name][0])):
+            by_row[start[name][1]].append(name)
+        placed = [
+            {**item, "x": start[item["name"]][0], "y": start[item["name"]][1]}
+            for item in members
+        ]
+        compaction_moves += _compact(
+            placed, streams, separation_x, separation_y, ordered_rows=list(by_row.values()),
+        )
+        left = min(item["x"] for item in placed)
+        right = max(item["x"] + item["width"] for item in placed)
+        for item in placed:
+            item["x"] = (item["x"] - left) + offset_x
+            positions[item["name"]] = item
+        offset_x += (right - left) + separation_x
+
+    return [positions[item["name"]] for item in items], compaction_moves
+
+
 def optimize_macro_placement(
     items: list[dict],
     edges: list[dict],
@@ -503,24 +632,28 @@ def optimize_macro_placement(
     """Place all macros from the stream graph and return legal local coordinates."""
     if not items:
         return [], {"algorithm": "multiresolution_stream_grid", "levels": []}
-    representative = median(min(item["width"], item["height"]) for item in items)
-    coarse_pitch = max(1.0, representative / 2.0)
-    pitches = [coarse_pitch, max(0.5, coarse_pitch / 2.0)]
-    start = None
+    row_placement = _place_pipeline_groups(items, edges, separation_x, separation_y)
     levels = []
-    for pitch in pitches:
-        start, metrics = _grid_level(
-            items, edges, pitch, start, separation_x, separation_y,
-            max_passes, minimum_improvement,
-        )
-        levels.append(metrics)
-
-    placements = [
-        {**item, "x": start[item["name"]][0], "y": start[item["name"]][1]}
-        for item in items
-    ]
-    legalization_moves = _legalize(placements, edges, separation_x, separation_y)
-    compaction_moves = _compact(placements, edges, separation_x, separation_y)
+    if row_placement is None:
+        representative = median(min(item["width"], item["height"]) for item in items)
+        coarse_pitch = max(1.0, representative / 2.0)
+        pitches = [coarse_pitch, max(0.5, coarse_pitch / 2.0)]
+        start = None
+        for pitch in pitches:
+            start, metrics = _grid_level(
+                items, edges, pitch, start, separation_x, separation_y,
+                max_passes, minimum_improvement,
+            )
+            levels.append(metrics)
+        placements = [
+            {**item, "x": start[item["name"]][0], "y": start[item["name"]][1]}
+            for item in items
+        ]
+        legalization_moves = _legalize(placements, edges, separation_x, separation_y)
+        compaction_moves = _compact(placements, edges, separation_x, separation_y)
+    else:
+        placements, compaction_moves = row_placement
+        legalization_moves = 0
     minimum_x = min(item["x"] for item in placements)
     minimum_y = min(item["y"] for item in placements)
     for item in placements:
@@ -529,7 +662,7 @@ def optimize_macro_placement(
     width = max(item["x"] + item["width"] for item in placements)
     height = max(item["y"] + item["height"] for item in placements)
     return placements, {
-        "algorithm": "multiresolution_stream_grid",
+        "algorithm": "feed_forward_rows" if row_placement is not None else "multiresolution_stream_grid",
         "cost_function": "normalized_wire + normalized_bbox_area + 2*normalized_overlap + normalized_direction + 0.5*normalized_boundary_side",
         "levels": levels,
         "legalization_moves": legalization_moves,

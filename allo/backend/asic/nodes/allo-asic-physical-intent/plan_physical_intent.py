@@ -395,9 +395,12 @@ def _stream_direction(left_semantic: str, right_semantic: str) -> str | None:
     return None
 
 
-def stream_instance_edges(plan: dict, semantic_to_name: dict[str, str]) -> list[dict]:
+def stream_instance_edges(
+    plan: dict, semantic_to_name: dict[str, str], *, include_stream_roles: bool = False,
+) -> list[dict]:
     """Build exact instance edges from the pre-HLS whole-region stream graph."""
     accumulated = defaultdict(float)
+    unconfirmed_edges = set()
     for channel in plan.get("whole_region_connections", []):
         endpoints = [
             endpoint for endpoint in channel.get("endpoints", [])
@@ -416,9 +419,21 @@ def stream_instance_edges(plan: dict, semantic_to_name: dict[str, str]) -> list[
             if left_name == right_name:
                 continue
             direction = _stream_direction(left_semantic, right_semantic)
-            accumulated[(left_name, right_name, direction)] += _stream_width(channel)
+            key = (left_name, right_name, direction)
+            accumulated[key] += _stream_width(channel)
+            if left.get("role") != "producer" or right.get("role") != "consumer":
+                unconfirmed_edges.add(key)
     return [
-        {"left": left, "right": right, "direction": direction, "weight": weight}
+        {
+            "left": left,
+            "right": right,
+            "direction": direction,
+            "weight": weight,
+            **(
+                {"producer_to_consumer": (left, right, direction) not in unconfirmed_edges}
+                if include_stream_roles else {}
+            ),
+        }
         for (left, right, direction), weight in sorted(accumulated.items())
     ]
 
@@ -937,7 +952,7 @@ def main() -> None:
         for members in grouped.values()
         for item in members
     }
-    instance_edges = stream_instance_edges(plan, semantic_to_name)
+    instance_edges = stream_instance_edges(plan, semantic_to_name, include_stream_roles=True)
 
     # Preserve the original one-rigid-cluster-per-kernel behavior unless the
     # explicit experimental flag is enabled and a complete repeated stencil is
